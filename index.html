@@ -587,6 +587,23 @@
           top: 68px;
         }
       }
+
+      #snapshot[data-status] {
+        font-size: 12px;
+        padding: 6px 10px;
+        border-radius: 20px;
+        background: #edf3f5;
+        color: #536779;
+      }
+      #snapshot[data-status="live"] {
+        background: #e5f5ed;
+        color: #096a55;
+      }
+      #snapshot[data-status="offline"],
+      #snapshot[data-status="idle"] {
+        background: #fff5df;
+        color: #8a591b;
+      }
     </style>
   </head>
   <body>
@@ -701,9 +718,7 @@
 </script>
     <script>
       "use strict";
-      const DATA = JSON.parse(
-        document.getElementById("graph-data").textContent,
-      );
+      let DATA = JSON.parse(document.getElementById("graph-data").textContent);
       const $ = (id) => document.getElementById(id),
         el = (tag, cls, text) => {
           const e = document.createElement(tag);
@@ -1477,7 +1492,7 @@
           el(
             "p",
             "",
-            "Static index snapshot. Python import boundaries are supplemented from the source. Some runtime relationships require source inspection.",
+            "This graph follows completed watcher updates. Python import boundaries are supplemented from the source. Some runtime relationships require source inspection.",
           ),
         );
         panel.append(note);
@@ -1695,40 +1710,44 @@
       };
       $("about").onclick = () => $("about-dialog").showModal();
       $("close-about").onclick = () => $("about-dialog").close();
-      const about = $("about-content");
-      about.append(
-        el(
-          "p",
-          "",
-          `Project ${DATA.project}. Indexed ${new Date(DATA.indexedAt).toLocaleString()}.`,
-        ),
-      );
-      DATA.notes.forEach((note) => about.append(el("p", "", note)));
-      about.append(el("h3", "", "Files with partial coverage"));
-      DATA.coverage.forEach((gap) => {
-        about.append(
-          el(
-            "p",
-            "file-path",
-            gap.path + " · " + gap.coverage.map((c) => c.detail).join(", "),
-          ),
-        );
-      });
-      if (DATA.importFailures.length)
+      function renderAbout() {
+        const about = $("about-content");
+        about.replaceChildren();
         about.append(
           el(
             "p",
             "",
-            `${DATA.importFailures.length} Python files could not be parsed for supplemental imports.`,
+            `Project ${DATA.project}. Indexed ${new Date(DATA.indexedAt).toLocaleString()}.`,
           ),
         );
-      about.append(
-        el(
-          "p",
-          "",
-          "Modules aggregate file-level imports and calls between their definitions. A grouped dependency node combines the modules in that group. The function view shows up to 400 symbols ranked by entry status and degree; selecting a module or using search narrows the scope.",
-        ),
-      );
+        DATA.notes.forEach((note) => about.append(el("p", "", note)));
+        about.append(el("h3", "", "Files with partial coverage"));
+        DATA.coverage.forEach((gap) => {
+          about.append(
+            el(
+              "p",
+              "file-path",
+              gap.path + " · " + gap.coverage.map((c) => c.detail).join(", "),
+            ),
+          );
+        });
+        if (DATA.importFailures.length)
+          about.append(
+            el(
+              "p",
+              "",
+              `${DATA.importFailures.length} Python files could not be parsed for supplemental imports.`,
+            ),
+          );
+        about.append(
+          el(
+            "p",
+            "",
+            "Modules aggregate file-level imports and calls between their definitions. A grouped dependency node combines the modules in that group. The function view shows up to 400 symbols ranked by entry status and degree; selecting a module or using search narrows the scope.",
+          ),
+        );
+      }
+      renderAbout();
       $("snapshot").textContent =
         "Snapshot · " +
         new Date(DATA.indexedAt).toLocaleDateString(undefined, {
@@ -1753,7 +1772,9 @@
       });
       window.graphExplorer = {
         state,
-        data: DATA,
+        get data() {
+          return DATA;
+        },
         get visibleNodes() {
           return viewNodes;
         },
@@ -1764,6 +1785,174 @@
         update,
         fit,
       };
+    </script>
+    <script id="live-refresh">
+      "use strict";
+
+      const liveEndpoint =
+        location.protocol === "file:"
+          ? "http://127.0.0.1:9750"
+          : location.origin;
+      let loadedVersion = null;
+      let liveRequestRunning = false;
+      let refreshTimer = null;
+
+      function stableIdentity(node) {
+        if (!node) return null;
+        return node.qualified || `${node.kind}|${node.path || node.id}`;
+      }
+
+      function applyLiveGraph(graph) {
+        const identities = new Set(graph.nodes.map((node) => node.id));
+        if (
+          identities.size !== graph.nodes.length ||
+          graph.edges.some(
+            (edge) =>
+              !identities.has(edge.source) || !identities.has(edge.target),
+          )
+        ) {
+          throw new Error(
+            "The new graph has incomplete relationships. Waiting for a complete update.",
+          );
+        }
+        const selected = stableIdentity(
+          viewMap.get(state.selected) || nodeMap.get(state.selected),
+        );
+        const focused = stableIdentity(nodeMap.get(state.focus));
+        const positions = new Map(
+          viewNodes.map((node) => [
+            stableIdentity(node),
+            { x: node.x, y: node.y },
+          ]),
+        );
+
+        DATA = graph;
+        nodeMap.clear();
+        groupMap.clear();
+        adjacency.clear();
+        DATA.nodes.forEach((node) => nodeMap.set(node.id, node));
+        DATA.groups.forEach((group) => groupMap.set(group.id, group));
+        DATA.edges.forEach((edge) => {
+          for (const id of [edge.source, edge.target]) {
+            if (!adjacency.has(id)) adjacency.set(id, []);
+            adjacency.get(id).push(edge);
+          }
+        });
+        state.selected =
+          DATA.nodes.find((node) => stableIdentity(node) === selected)?.id ||
+          null;
+        state.focus =
+          DATA.nodes.find((node) => stableIdentity(node) === focused)?.id ||
+          null;
+        if (selected?.startsWith("Dependency group|group:")) {
+          state.selected = selected.slice("Dependency group|".length);
+        }
+        document.querySelectorAll("[data-group]").forEach((input) => {
+          input.closest("label").querySelector(".count").textContent = countFor(
+            input.dataset.group,
+          );
+        });
+        buildView();
+        if (loadedVersion !== null) {
+          const placed = [];
+          const added = [];
+          for (const node of viewNodes) {
+            const oldPosition = positions.get(stableIdentity(node));
+            if (oldPosition) {
+              Object.assign(node, oldPosition);
+              placed.push(node);
+            } else {
+              added.push(node);
+            }
+          }
+          for (const node of added) {
+            while (
+              placed.some(
+                (other) =>
+                  node.x < other.x + other.w + 8 &&
+                  node.x + node.w + 8 > other.x &&
+                  node.y < other.y + other.h + 8 &&
+                  node.y + node.h + 8 > other.y,
+              )
+            ) {
+              node.y += 82;
+            }
+            placed.push(node);
+          }
+        }
+        stats();
+        renderSearch();
+        renderDetails();
+        renderAbout();
+        sync();
+        if (loadedVersion === null) fit();
+        else draw();
+      }
+
+      function setLiveStatus(status, message) {
+        const badge = $("snapshot");
+        badge.dataset.status = status;
+        badge.textContent = message;
+        const indexed = new Date(DATA.indexedAt).toLocaleString();
+        badge.title = `Index updated ${indexed}. Checking the local watcher every three seconds.`;
+      }
+
+      async function fetchGraphJson(path) {
+        const response = await fetch(liveEndpoint + path, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(path === "/api/graph" ? 120000 : 15000),
+        });
+        const body = await response.json();
+        if (!response.ok)
+          throw new Error(
+            body.error || `Graph service returned ${response.status}`,
+          );
+        return body;
+      }
+
+      async function refreshLiveGraph() {
+        if (liveRequestRunning) return;
+        liveRequestRunning = true;
+        try {
+          const status = await fetchGraphJson("/api/graph-version");
+          if (status.version !== loadedVersion) {
+            setLiveStatus("loading", "Loading current index…");
+            const graph = await fetchGraphJson("/api/graph");
+            applyLiveGraph(graph);
+            loadedVersion = graph.version;
+          }
+          const updated = new Date(DATA.indexedAt).toLocaleTimeString(
+            undefined,
+            {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            },
+          );
+          setLiveStatus(
+            status.watcherRunning ? "live" : "idle",
+            `${status.watcherRunning ? "Live" : "Watcher idle"} · ${updated}`,
+          );
+        } catch (error) {
+          setLiveStatus("offline", "Disconnected · retrying");
+          $("snapshot").title =
+            `${error.message}. Showing the last loaded graph. Run Start Graph.cmd if the local service is stopped.`;
+        } finally {
+          liveRequestRunning = false;
+          clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(refreshLiveGraph, 3000);
+        }
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) refreshLiveGraph();
+      });
+      window.addEventListener("online", refreshLiveGraph);
+      window.graphExplorer.refresh = refreshLiveGraph;
+      window.graphExplorer.applyLiveGraph = applyLiveGraph;
+      window.graphExplorer.getTransform = () => ({ ...transform });
+      setLiveStatus("loading", "Connecting to watcher…");
+      refreshLiveGraph();
     </script>
   </body>
 </html>
