@@ -34,7 +34,7 @@ if errorlevel 1 goto git_error
 
 :push_page
 echo Pushing index.html to %GRAPH_BRANCH%...
-git push "%GRAPH_REPOSITORY%" HEAD:refs/heads/%GRAPH_BRANCH%
+git push origin HEAD:refs/heads/%GRAPH_BRANCH%
 if errorlevel 1 goto push_error
 echo.
 echo Published index.html successfully.
