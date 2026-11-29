@@ -55,7 +55,7 @@ try {
   await send('Runtime.enable');
   await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1100, deviceScaleFactor: 1, mobile: false });
   await send('Page.addScriptToEvaluateOnNewDocument', {
-    source: 'window.fetch = () => Promise.reject(new Error("Offline snapshot test"));',
+    source: 'window.__watcherRequests = []; window.fetch = (url) => { window.__watcherRequests.push(String(url)); return Promise.reject(new Error("Offline snapshot test")); };',
   });
   const page = fileURLToPath(new URL('../index.html', import.meta.url));
   await send('Page.navigate', { url: pathToFileURL(page).href });
@@ -66,6 +66,10 @@ try {
     await pause(100);
   }
   assert.ok(ready, 'The graph viewer did not initialize.');
+  await evaluate('document.fonts.ready.then(() => true)');
+  assert.equal(await evaluate('window.graphExplorer.mode'), 'local');
+  assert.ok(await evaluate('window.__watcherRequests.some(url => url.endsWith("/api/graph-version"))'),
+    'The local viewer must retain its watcher connection.');
   const initial = await evaluate(`(() => {
     const rows = [...document.querySelectorAll('[data-group]')];
     return { labels: rows.map(row => row.closest('label').textContent),
@@ -116,6 +120,60 @@ try {
   assert.equal(result.visibleNodes, 3);
   assert.deepEqual(errors, [], 'Uncaught browser errors');
   console.log(`Browser regression passed: initial ${initial.labels.length} populated groups; live additions, removals, dependency lanes, filters and reset verified.`);
+
+  const published = fileURLToPath(new URL('../public/index.html', import.meta.url));
+  assert.ok(fs.existsSync(published), 'Run node build_public.mjs before the browser regression.');
+  await send('Page.navigate', { url: pathToFileURL(published).href });
+  let publicReady = false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    publicReady = await evaluate('window.graphExplorer?.mode === "snapshot"');
+    if (publicReady) break;
+    await pause(100);
+  }
+  assert.ok(publicReady, 'The published snapshot did not initialize.');
+  await evaluate('document.fonts.ready.then(() => true)');
+  await pause(3300);
+  const publicState = await evaluate(`(() => ({
+    title: document.title, brand: document.querySelector('.title').textContent,
+    logo: !!document.getElementById('spatiala-mark'),
+    font: [...document.fonts].some(font => font.family === 'Allura' && font.status === 'loaded'),
+    watcherScript: !!document.getElementById('live-refresh'),
+    requests: window.__watcherRequests.length,
+    badge: document.getElementById('snapshot').textContent,
+    liveApply: typeof window.graphExplorer.applyLiveGraph,
+    note: document.querySelector('.data-note')?.textContent || ''
+  }))()`);
+  assert.equal(publicState.title, 'Spatiala');
+  assert.equal(publicState.brand, 'Spatiala');
+  assert.ok(publicState.logo && publicState.font, 'Shared branding/font did not load.');
+  assert.equal(publicState.watcherScript, false);
+  assert.equal(publicState.requests, 0, 'The published page must not poll any endpoint.');
+  assert.equal(publicState.liveApply, 'undefined');
+  assert.match(publicState.badge, /^Snapshot/);
+  assert.doesNotMatch(publicState.note, /follows completed watcher/);
+  await evaluate(`(() => {
+    const search = document.getElementById('search');
+    search.value = 'pipeline/unity'; search.dispatchEvent(new Event('input'));
+  })()`);
+  await pause(200);
+  assert.ok(await evaluate('window.graphExplorer.visibleNodes.some(node => node.path?.includes("pipeline/unity"))'),
+    'Search must work in the published snapshot.');
+  await evaluate('document.getElementById("reset").click()');
+  if (process.env.GRAPH_PUBLIC_SCREENSHOT) {
+    const screenshot = await send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(process.env.GRAPH_PUBLIC_SCREENSHOT, Buffer.from(screenshot.data, 'base64'));
+  }
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await pause(100);
+  const mobile = await evaluate(`(() => ({
+    headerWidth: document.querySelector('header').scrollWidth, width: innerWidth,
+    mark: getComputedStyle(document.querySelector('.brand')).display !== 'none',
+    wordmark: getComputedStyle(document.querySelector('.title')).fontFamily
+  }))()`);
+  assert.ok(mobile.headerWidth <= mobile.width, 'Spatiala header must fit a mobile viewport.');
+  assert.ok(mobile.mark && mobile.wordmark.includes('Allura'));
+  assert.deepEqual(errors, [], 'Uncaught browser errors after snapshot navigation');
+  console.log('Published browser regression passed: no watcher requests, snapshot badge, search, Spatiala font/mark and mobile header verified.');
 } finally {
   if (socket) socket.close();
   browser.kill();

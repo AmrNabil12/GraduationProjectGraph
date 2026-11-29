@@ -21,6 +21,23 @@ def write(root, path, text=''):
 
 
 class DynamicGroupTests(unittest.TestCase):
+    def test_renamed_and_moved_graph_modules_replace_their_old_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_path = 'pipeline/original_stage.py'
+            write(root, old_path)
+            rows = [file_row('old', old_path)]
+            before = assemble_graph(raw_graph(root, rows), root)
+            old_group = before['groups'][0]['id']
+            new_path = 'features/photogrammetry/reconstruct.py'
+            (root / new_path).parent.mkdir(parents=True)
+            (root / old_path).rename(root / new_path)
+            rows.append(file_row('moved', new_path))
+            moved = assemble_graph(raw_graph(root, rows), root)
+            self.assertEqual([group['name'] for group in moved['groups']], ['features / photogrammetry'])
+            self.assertNotIn(old_group, {group['id'] for group in moved['groups']})
+            self.assertEqual({node['path'] for node in moved['nodes']}, {new_path})
+
     def test_splits_application_modules_and_only_emits_populated_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
